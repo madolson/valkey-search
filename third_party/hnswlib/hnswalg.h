@@ -1331,38 +1331,41 @@ class HierarchicalNSW
       if (linkListSize != 0) {
         loadCheck(linkListSize % size_links_per_element_ == 0,
                   "upper-level link-list size is not a multiple of the stride");
-        // With validation disabled, clamp the level to max_level so a corrupt
-        // size cannot drive the allocation below.
         size_t declared_level = linkListSize / size_links_per_element_;
         int max_level = maxlevel_.load(std::memory_order_relaxed);
         loadCheck(
             max_level >= 0 && declared_level <= static_cast<size_t>(max_level),
             "element level exceeds max_level");
-        int level = max_level < 0
-                        ? 0
-                        : static_cast<int>(std::min(
-                              declared_level, static_cast<size_t>(max_level)));
         VMSDK_ASSIGN_OR_RETURN(auto link_list_chunk, input.LoadChunk());
         loadCheck(link_list_chunk->size() == linkListSize,
                   "upper-level link-list chunk has the wrong size");
-        // Allocate from the derived level count (== linkListSize for valid
-        // data) so get_linklist() stays in-bounds for levels 1..level
-        // regardless of whether validation is enabled.
-        size_t alloc_size =
-            static_cast<size_t>(level) * size_links_per_element_;
-        char *links = new char[alloc_size];
-        memset(links, 0, alloc_size);
-        memcpy(links, link_list_chunk->data(),
-               std::min(alloc_size, link_list_chunk->size()));
-        // Store the pointer, then publish the level, so the two stay in sync
-        // for clear() even if a later check throws.
-        *reinterpret_cast<char **>((*linkLists_)[i]) = links;
-        element_levels_[i] = level;
-        // Validate per-level neighbor counts. Neighbor ids are validated in the
-        // global pass, since their target slots may not be loaded yet.
-        for (int l = 1; l <= level; l++) {
-          loadCheck(getListCount(get_linklist(i, l)) <= maxM_,
-                    "upper-level neighbor count exceeds M");
+        // With validation disabled, clamp the level to max_level and to the
+        // levels the chunk holds, so a corrupt size or header cannot drive the
+        // allocation below.
+        size_t level_bound =
+            std::min(link_list_chunk->size() / size_links_per_element_,
+                     static_cast<size_t>(std::max(max_level, 0)));
+        int level = static_cast<int>(std::min(declared_level, level_bound));
+        if (level > 0) {
+          // Allocate from the derived level count (== linkListSize for valid
+          // data) so get_linklist() stays in-bounds for levels 1..level
+          // regardless of whether validation is enabled.
+          size_t alloc_size =
+              static_cast<size_t>(level) * size_links_per_element_;
+          char *links = new char[alloc_size];
+          memset(links, 0, alloc_size);
+          memcpy(links, link_list_chunk->data(),
+                 std::min(alloc_size, link_list_chunk->size()));
+          // Store the pointer, then publish the level, so the two stay in sync
+          // for clear() even if a later check throws.
+          *reinterpret_cast<char **>((*linkLists_)[i]) = links;
+          element_levels_[i] = level;
+          // Validate per-level neighbor counts. Neighbor ids are validated in
+          // the global pass, since their target slots may not be loaded yet.
+          for (int l = 1; l <= level; l++) {
+            loadCheck(getListCount(get_linklist(i, l)) <= maxM_,
+                      "upper-level neighbor count exceeds M");
+          }
         }
       }
     }

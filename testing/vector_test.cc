@@ -4169,6 +4169,39 @@ TEST_F(VectorIndexTest, ValidationDisabledClampsElementLevelToMaxLevel) {
   }
 }
 
+TEST_F(VectorIndexTest, ValidationDisabledBoundsLevelsByHeaderAndChunk) {
+  // A huge header max_level: the level is bounded by the chunk's 2 levels.
+  {
+    auto golden = MultiLayerGolden();
+    auto g = AnalyzeGolden(golden);
+    auto h = GetHeader(golden);
+    h.set_max_level(1 << 30);
+    SetHeader(&golden, h);
+    PokeAt<uint64_t>(&golden.chunks[g.size_chunk[g.enterpoint]], 0,
+                     (uint64_t{1} << 30) * kStride);
+    hnswlib::L2Space space{kDimensions};
+    VectorHNSW<float>::HNSWIndex algo;
+    VMSDK_EXPECT_OK(
+        LoadGolden(golden, kGoldenMax, /*validate=*/false, space, algo));
+    EXPECT_EQ(algo.element_levels_[g.enterpoint], g.maxlevel);
+  }
+  // A negative header max_level: every node is level 0.
+  {
+    auto golden = MultiLayerGolden();
+    auto h = GetHeader(golden);
+    h.set_max_level(-1);
+    SetHeader(&golden, h);
+    hnswlib::L2Space space{kDimensions};
+    VectorHNSW<float>::HNSWIndex algo;
+    VMSDK_EXPECT_OK(
+        LoadGolden(golden, kGoldenMax, /*validate=*/false, space, algo));
+    EXPECT_EQ(algo.maxlevel_.load(), 0);
+    for (size_t i = 0; i < algo.cur_element_count_; i++) {
+      EXPECT_EQ(algo.element_levels_[i], 0);
+    }
+  }
+}
+
 TEST_F(VectorIndexTest, ValidationDisabledMovesEntryPointToATallestNode) {
   auto golden = MultiLayerGolden();
   auto g = AnalyzeGolden(golden);
