@@ -119,6 +119,11 @@ constexpr absl::string_view kInkeysParam{"INKEYS"};
 struct LimitParameter {
   uint64_t first_index{0};
   uint64_t number{10};
+  // Results needed to serve the LIMIT, saturating instead of wrapping.
+  uint64_t End() const {
+    return number > UINT64_MAX - first_index ? UINT64_MAX
+                                             : first_index + number;
+  }
 };
 
 struct ReturnAttribute {

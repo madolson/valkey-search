@@ -157,6 +157,8 @@ def validate_limit_queries(client: Valkey):
     assert result[0] == 4  # Total count only
     assert len(result) == 1
 
+limit_overflow_docs = {0: 50, 1: 30, 2: 10, 3: 40, 4: 20, 5: 90, 6: 70, 7: 60, 8: 80}
+
 def validate_bare_wildcard_queries(client: Valkey):
     """
         Test bare '*' match-all behavior for non-vector FT.SEARCH in DIALECT 2.
@@ -175,6 +177,30 @@ def validate_bare_wildcard_queries(client: Valkey):
     result = client.execute_command("FT.SEARCH", "products", "*", "SORTBY", "price", "ASC", "NOCONTENT", "DIALECT", "2")
     assert result[0] == 4
     assert len(result) == 5
+
+def validate_limit_overflow_queries(client: Valkey):
+    """
+        LIMIT offset count with offset + count >= 2^64 returns the same rows as
+        a count that fits.
+    """
+    by_w = [f"lo:{i}".encode() for i in sorted(limit_overflow_docs, key=limit_overflow_docs.get)]
+    for order, expected in (("ASC", by_w), ("DESC", list(reversed(by_w)))):
+        base = ["FT.SEARCH", "lo_idx", "@w:[0 100]", "SORTBY", "w", order, "NOCONTENT"]
+        bounded = client.execute_command(*base, "LIMIT", "2", "100")
+        assert bounded == [len(by_w), *expected[2:]], (order, bounded)
+        huge = client.execute_command(*base, "LIMIT", "2", str(2**64 - 1))
+        assert huge == bounded, (order, huge)
+    # Without SORTBY the row order is not specified, so compare the row count.
+    base = ["FT.SEARCH", "lo_idx", "@w:[0 100]", "NOCONTENT"]
+    huge = client.execute_command(*base, "LIMIT", "2", str(2**64 - 1))
+    assert huge[0] == len(by_w) and len(huge) == len(by_w) - 1, huge
+
+def create_limit_overflow_data(index_client: Valkey, data_client):
+    assert index_client.execute_command(
+        "FT.CREATE", "lo_idx", "ON", "HASH", "PREFIX", "1", "lo:",
+        "SCHEMA", "w", "NUMERIC") == b"OK"
+    for i, w in limit_overflow_docs.items():
+        assert data_client.execute_command("HSET", f"lo:{i}", "w", w) == 1
 
 def create_bulk_data_standalone(client: Valkey):
     """
@@ -1304,6 +1330,12 @@ class TestNonVector(ValkeySearchTestCaseBase):
                 "FT.SEARCH", "idx", "@color:{red}", "NOCONTENT")
             assert result == [1, b"k:1"], f"{old} -> {new}: {result}"
 
+    def test_limit_offset_count_overflow(self):
+        client: Valkey = self.server.get_new_client()
+        create_limit_overflow_data(client, client)
+        IndexingTestHelper.wait_for_indexing_complete_on_node(client, "lo_idx")
+        validate_limit_overflow_queries(client)
+
 class TestSortKeyPrefixGate(ValkeySearchTestCaseDebugMode):
     """
         The WITHSORTKEYS sort-key prefix ('#' for NUMERIC, '$' otherwise;
@@ -1850,6 +1882,25 @@ class TestNonVectorCluster(ValkeySearchClusterTestCase):
         client.execute_command("CONFIG SET search.info-developer-visible yes")
         assert client.info("search").get("search_nonvector_results_fetched_limited_count", 0) == 8
 
+
+class TestLimitOverflowCluster(ValkeySearchClusterTestCaseDebugMode):
+
+    def test_limit_offset_count_overflow_cluster(self):
+        cluster_client: ValkeyCluster = self.new_cluster_client()
+        coordinator: Valkey = self.new_client_for_primary(0)
+        create_limit_overflow_data(coordinator, cluster_client)
+        IndexingTestHelper.wait_for_indexing_complete_on_all_nodes(
+            self.get_all_primary_clients(), "lo_idx")
+        validate_limit_overflow_queries(coordinator)
+        # The per-shard limit for a query without SORTBY is ceil(K / N) when
+        # the data is uniform, which wrapped to 0 for K near 2^64.
+        for config, value in (("search.fanout-uniformity-min-index-size", "0"),
+                              ("search.fanout-data-uniformity", "100")):
+            assert coordinator.execute_command("CONFIG", "SET", config, value) == b"OK"
+        result = coordinator.execute_command(
+            "FT.SEARCH", "lo_idx", "@w:[0 100]", "NOCONTENT",
+            "LIMIT", "0", str(2**64 - 1))
+        assert sorted(result[1:]) == sorted(f"lo:{i}".encode() for i in limit_overflow_docs), result
 
 class TestSortByAliasCluster(ValkeySearchClusterTestCaseDebugMode):
     """
