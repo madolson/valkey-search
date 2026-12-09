@@ -1262,19 +1262,24 @@ class HierarchicalNSW
       memcpy((*data_level0_memory_)[i] + label_offset_, (char *)&id,
              sizeof(labeltype));
 
-      // Validate the level-0 link list now that it is in place. The neighbor
-      // scan is clamped to maxM0_ so it stays within the record even when the
-      // (corrupt) count is larger and validation is disabled.
+      // Validate the level-0 link list now that it is in place. With
+      // validation disabled, the list keeps only the first maxM0_ links that
+      // are in range, since graph walks follow links without checking them.
       linklistsizeint *ll0 = get_linklist0(i);
       size_t l0_count = getListCount(ll0);
       loadCheck(l0_count <= maxM0_, "level-0 neighbor count exceeds 2*M");
       tableint *l0_neighbors = (tableint *)(ll0 + 1);
       size_t l0_scan = std::min(l0_count, maxM0_);
+      size_t l0_kept = 0;
       for (size_t j = 0; j < l0_scan; j++) {
         loadCheck(l0_neighbors[j] < target_element_count,
                   "level-0 neighbor id out of range");
         loadCheck(l0_neighbors[j] != i, "level-0 self-loop");
+        if (l0_neighbors[j] < target_element_count) {
+          l0_neighbors[l0_kept++] = l0_neighbors[j];
+        }
       }
+      setListCount(ll0, l0_kept);
     }
 
     std::vector<std::mutex>(max_elements).swap(link_list_locks_);
@@ -1326,9 +1331,17 @@ class HierarchicalNSW
       if (linkListSize != 0) {
         loadCheck(linkListSize % size_links_per_element_ == 0,
                   "upper-level link-list size is not a multiple of the stride");
-        int level = linkListSize / size_links_per_element_;
-        loadCheck(level <= maxlevel_.load(std::memory_order_relaxed),
-                  "element level exceeds max_level");
+        // With validation disabled, clamp the level to max_level so a corrupt
+        // size cannot drive the allocation below.
+        size_t declared_level = linkListSize / size_links_per_element_;
+        int max_level = maxlevel_.load(std::memory_order_relaxed);
+        loadCheck(
+            max_level >= 0 && declared_level <= static_cast<size_t>(max_level),
+            "element level exceeds max_level");
+        int level = max_level < 0
+                        ? 0
+                        : static_cast<int>(std::min(
+                              declared_level, static_cast<size_t>(max_level)));
         VMSDK_ASSIGN_OR_RETURN(auto link_list_chunk, input.LoadChunk());
         loadCheck(link_list_chunk->size() == linkListSize,
                   "upper-level link-list chunk has the wrong size");
@@ -1362,10 +1375,20 @@ class HierarchicalNSW
     if (cur_element_count_ > 0) {
       tableint enterpoint_node =
           enterpoint_node_.load(std::memory_order_relaxed);
-      loadCheck(enterpoint_node < cur_element_count_ &&
-                    element_levels_[enterpoint_node] ==
-                        maxlevel_.load(std::memory_order_relaxed),
-                "enterpoint node is not at max_level");
+      bool enterpoint_ok = enterpoint_node < cur_element_count_ &&
+                           element_levels_[enterpoint_node] ==
+                               maxlevel_.load(std::memory_order_relaxed);
+      loadCheck(enterpoint_ok, "enterpoint node is not at max_level");
+      if (!enterpoint_ok) {
+        // Validation is disabled. Walks start at max_level on the entry point,
+        // so make it a tallest node.
+        tableint tallest = 0;
+        for (tableint n = 1; n < cur_element_count_; n++) {
+          if (element_levels_[n] > element_levels_[tallest]) tallest = n;
+        }
+        enterpoint_node_.store(tallest, std::memory_order_relaxed);
+        maxlevel_.store(element_levels_[tallest], std::memory_order_relaxed);
+      }
     }
     // Every upper-level link must target a slot that actually exists at that
     // level; otherwise a graph descent would over-read the target's smaller
@@ -1375,10 +1398,11 @@ class HierarchicalNSW
       for (int level = 1; level <= element_levels_[i]; level++) {
         linklistsizeint *ll = get_linklist(i, level);
         size_t count = getListCount(ll);
-        // count was bounded to maxM_ per-record; clamp the scan so a corrupt
-        // count cannot over-read the per-level region when validation is off.
+        // count was bounded to maxM_ per-record. With validation disabled,
+        // the list keeps only the first maxM_ links a walk can follow.
         size_t scan = std::min(count, maxM_);
         tableint *neighbors = (tableint *)(ll + 1);
+        size_t kept = 0;
         for (size_t j = 0; j < scan; j++) {
           tableint e = neighbors[j];
           loadCheck(e < cur_element_count_,
@@ -1388,7 +1412,11 @@ class HierarchicalNSW
           // e is out of range (the first check above did not throw).
           loadCheck(e >= cur_element_count_ || element_levels_[e] >= level,
                     "upper-level neighbor is absent at that level");
+          if (e < cur_element_count_ && element_levels_[e] >= level) {
+            neighbors[kept++] = e;
+          }
         }
+        setListCount(ll, kept);
       }
     }
 

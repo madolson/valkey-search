@@ -3183,11 +3183,10 @@ ChunkStream BuildGoldenChunks(const std::vector<int> &force_levels,
   return golden;
 }
 
-absl::Status LoadGolden(ChunkStream &golden, size_t max_elements,
-                        bool validate) {
+absl::Status LoadGolden(ChunkStream &golden, size_t max_elements, bool validate,
+                        hnswlib::L2Space &space,
+                        VectorHNSW<float>::HNSWIndex &algo) {
   golden.Rewind();
-  hnswlib::L2Space space{kDimensions};
-  VectorHNSW<float>::HNSWIndex algo;
   auto generator = [](absl::string_view vector_data, bool is_marked_deleted,
                       hnswlib::labeltype) {
     float reciprocal_magnitude = CalcReciprocalMagnitude(
@@ -3201,6 +3200,13 @@ absl::Status LoadGolden(ChunkStream &golden, size_t max_elements,
   } catch (const std::exception &e) {
     return absl::InternalError(e.what());
   }
+}
+
+absl::Status LoadGolden(ChunkStream &golden, size_t max_elements,
+                        bool validate) {
+  hnswlib::L2Space space{kDimensions};
+  VectorHNSW<float>::HNSWIndex algo;
+  return LoadGolden(golden, max_elements, validate, space, algo);
 }
 
 struct GoldenLayout {
@@ -4147,6 +4153,85 @@ TEST_F(VectorIndexTest, ValidationDisabledBypassesChecks) {
   // Enabled: rejected. Disabled: loads (the self-loop is not memory-unsafe).
   EXPECT_FALSE(LoadGolden(golden, kGoldenMax, /*validate=*/true).ok());
   VMSDK_EXPECT_OK(LoadGolden(golden, kGoldenMax, /*validate=*/false));
+}
+
+TEST_F(VectorIndexTest, ValidationDisabledClampsElementLevelToMaxLevel) {
+  // The second size is about 18 EB, whose level count does not fit an int.
+  for (uint64_t size : {3 * kStride, (UINT64_MAX / kStride) * kStride}) {
+    auto golden = MultiLayerGolden();
+    auto g = AnalyzeGolden(golden);
+    PokeAt<uint64_t>(&golden.chunks[g.size_chunk[g.enterpoint]], 0, size);
+    hnswlib::L2Space space{kDimensions};
+    VectorHNSW<float>::HNSWIndex algo;
+    VMSDK_EXPECT_OK(
+        LoadGolden(golden, kGoldenMax, /*validate=*/false, space, algo));
+    EXPECT_EQ(algo.element_levels_[g.enterpoint], g.maxlevel);
+  }
+}
+
+TEST_F(VectorIndexTest, ValidationDisabledMovesEntryPointToATallestNode) {
+  auto golden = MultiLayerGolden();
+  auto g = AnalyzeGolden(golden);
+  // Demote the entry point to level 1 while the header still claims maxlevel 2.
+  PokeAt<uint64_t>(&golden.chunks[g.size_chunk[g.enterpoint]], 0, kStride);
+  golden.chunks[g.data_chunk[g.enterpoint]].resize(kStride);
+  hnswlib::L2Space space{kDimensions};
+  VectorHNSW<float>::HNSWIndex algo;
+  VMSDK_EXPECT_OK(
+      LoadGolden(golden, kGoldenMax, /*validate=*/false, space, algo));
+  EXPECT_EQ(algo.maxlevel_.load(), 1);
+  EXPECT_EQ(algo.element_levels_[algo.enterpoint_node_.load()], 1);
+}
+
+TEST_F(VectorIndexTest, ValidationDisabledDropsLinksAGraphWalkCannotFollow) {
+  constexpr uint32_t kPastTheGraph = 0xFFFFFF00;
+  auto golden = MultiLayerGolden();
+  auto g = AnalyzeGolden(golden);
+  std::string *ep_upper = &golden.chunks[g.data_chunk[g.enterpoint]];
+  // Entry point, level 1: a link past the graph.
+  PokeAt<uint16_t>(ep_upper, 0, 1);
+  PokeAt<uint32_t>(ep_upper, kU32, kPastTheGraph);
+  // Entry point, level 2: a link to element 1, which exists only at level 1.
+  PokeAt<uint16_t>(ep_upper, kStride, 1);
+  PokeAt<uint32_t>(ep_upper, kStride + kU32, 1);
+  // Element 1, level 1: a count past M.
+  PokeAt<uint16_t>(&golden.chunks[g.data_chunk[1]], 0, kM + 1);
+  // Element 2, level 0: a link past the graph.
+  PokeAt<uint16_t>(&golden.chunks[1 + 2], 0, 1);
+  PokeAt<uint32_t>(&golden.chunks[1 + 2], kU32, kPastTheGraph);
+  // Element 4, level 0: a count past 2*M.
+  PokeAt<uint16_t>(&golden.chunks[1 + 4], 0, 2 * kM + 1);
+
+  hnswlib::L2Space space{kDimensions};
+  VectorHNSW<float>::HNSWIndex algo;
+  VMSDK_EXPECT_OK(
+      LoadGolden(golden, kGoldenMax, /*validate=*/false, space, algo));
+  EXPECT_THAT(algo.getConnectionsWithLock(g.enterpoint, 1),
+              ::testing::Not(::testing::Contains(kPastTheGraph)));
+  EXPECT_THAT(algo.getConnectionsWithLock(g.enterpoint, 2),
+              ::testing::IsEmpty());
+  EXPECT_LE(algo.getConnectionsWithLock(1, 1).size(), static_cast<size_t>(kM));
+  EXPECT_THAT(algo.getConnectionsWithLock(2, 0),
+              ::testing::Not(::testing::Contains(kPastTheGraph)));
+  EXPECT_LE(algo.getConnectionsWithLock(4, 0).size(),
+            static_cast<size_t>(2 * kM));
+
+  // Modifying element 3 descends through the entry point's upper levels.
+  auto vector_allocator = CREATE_UNIQUE_PTR(
+      FixedSizeAllocator,
+      VectorRecord::kStorageHeaderSize + kDimensions * sizeof(float), true);
+  std::vector<float> v(kDimensions, 0.2f);
+  absl::string_view v_bytes(reinterpret_cast<const char *>(v.data()),
+                            v.size() * sizeof(float));
+  auto query = [&]() {
+    return QueryVector(VectorRecord::Construct(
+                           v_bytes, CalcReciprocalMagnitude(v.data(), v.size()),
+                           vector_allocator.get()),
+                       v_bytes.size(), false,
+                       data_model::VECTOR_DATA_TYPE_FLOAT32);
+  };
+  algo.addPoint(query(), /*label=*/3, -1);
+  EXPECT_EQ(algo.searchKnn(query(), /*k=*/1).size(), 1u);
 }
 
 // A vector's cosine distance to itself is 0 only up to rounding, and it is
