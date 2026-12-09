@@ -4157,7 +4157,8 @@ TEST_F(VectorIndexTest, ValidationDisabledBypassesChecks) {
 
 TEST_F(VectorIndexTest, ValidationDisabledClampsElementLevelToMaxLevel) {
   // The second size is about 18 EB, whose level count does not fit an int.
-  for (uint64_t size : {3 * kStride, (UINT64_MAX / kStride) * kStride}) {
+  const uint64_t sizes[] = {3 * kStride, (UINT64_MAX / kStride) * kStride};
+  for (uint64_t size : sizes) {
     auto golden = MultiLayerGolden();
     auto g = AnalyzeGolden(golden);
     PokeAt<uint64_t>(&golden.chunks[g.size_chunk[g.enterpoint]], 0, size);
