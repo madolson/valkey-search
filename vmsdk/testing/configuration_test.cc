@@ -241,6 +241,20 @@ TEST_F(ConfigTest, ParseArgsMissingValue) {
   FreeValkeyArgs(args);
 }
 
+TEST_F(ConfigTest, ParseArgsNumberOutOfRange) {
+  auto number = config::Builder<long long>("my-number", 42, 1, 1024).Build();
+  auto res = ModuleConfigManager::Instance().Init(&fake_ctx);
+  EXPECT_TRUE(res.ok());
+  for (const char *args_str : {"--my-number 0", "--my-number 1025"}) {
+    auto args = vmsdk::ToValkeyStringVector(args_str);
+    res = ModuleConfigManager::Instance().ParseAndLoadArgv(
+        &fake_ctx, args.data(), args.size());
+    EXPECT_TRUE(absl::IsOutOfRange(res)) << args_str << ": " << res;
+    EXPECT_EQ(number->GetValue(), 42) << args_str;
+    FreeValkeyArgs(args);
+  }
+}
+
 TEST_F(ConfigTest, CheckStringConfig) {
   auto str =
       config::StringBuilder("cpu-list", "1,2,3,4")
