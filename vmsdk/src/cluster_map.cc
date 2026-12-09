@@ -251,15 +251,6 @@ std::optional<NodeInfo> ClusterMap::ParseNodeInfo(
       (node_id_len == VALKEYMODULE_NODE_ID_LEN &&
        memcmp(node_id_char, my_node_id, VALKEYMODULE_NODE_ID_LEN) == 0);
 
-  // Check for invalid endpoint (nullptr, empty, or "?")
-  if (!is_local_node &&
-      (!node_primary_endpoint_char || node_primary_endpoint_len == 0 ||
-       (node_primary_endpoint_len == 1 &&
-        node_primary_endpoint_char[0] == '?'))) {
-    VMSDK_LOG(WARNING, nullptr) << "Invalid node primary endpoint";
-    return std::nullopt;
-  }
-
   // Get additional network metadata
   // Depending on the client RESP protocol version, the additional network
   // metadata might be a map(RESP3), or a flattened array(RESP2)
@@ -306,9 +297,26 @@ std::optional<NodeInfo> ClusterMap::ParseNodeInfo(
       CHECK(false) << kValkeyModuleCallErrorMsg;
   }
 
+  // The preferred endpoint is null with cluster-preferred-endpoint-type
+  // unknown-endpoint, and "?" with hostname when the node has none. In both
+  // cases the server still reports the node's ip in the metadata.
+  std::string endpoint;
+  if (node_primary_endpoint_char) {
+    endpoint.assign(node_primary_endpoint_char, node_primary_endpoint_len);
+  }
+  if (endpoint.empty() || endpoint == "?") {
+    auto ip_it = additional_network_metadata.find("ip");
+    if (ip_it != additional_network_metadata.end()) {
+      endpoint = ip_it->second;
+    }
+  }
+  if (!is_local_node && (endpoint.empty() || endpoint == "?")) {
+    VMSDK_LOG(WARNING, nullptr) << "Invalid node primary endpoint";
+    return std::nullopt;
+  }
+
   std::string node_id_str = std::string(node_id_char, node_id_len);
-  SocketAddress addr{.primary_endpoint = std::string(node_primary_endpoint_char,
-                                                     node_primary_endpoint_len),
+  SocketAddress addr{.primary_endpoint = std::move(endpoint),
                      .port = static_cast<uint16_t>(node_port)};
 
   // Check for duplicate socket addresses across different nodes
