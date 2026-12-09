@@ -725,6 +725,31 @@ TEST_F(ClusterMapTest, InvalidPrimaryEndpoint) {
   EXPECT_EQ(cluster_map->GetTargets(FanoutTargetMode::kAll).size(), 2);
 }
 
+TEST_F(ClusterMapTest, UnknownEndpointFallsBackToIp) {
+  std::vector<SlotRangeConfig> ranges = {
+      {.start_slot = 0,
+       .end_slot = 8191,
+       .primary = NodeConfig{"?", 30001, primary_ids.at(0), {"ip", "10.0.0.1"}},
+       .replicas = {NodeConfig{
+           "?", 30003, replica_ids.at(0), {"ip", "10.0.0.3"}}}},
+      {.start_slot = 8192,
+       .end_slot = 16383,
+       .primary = NodeConfig{"", 30002, primary_ids.at(1), {"ip", "10.0.0.2"}},
+       .replicas = {}}};
+
+  auto cluster_map = CreateClusterMapWithConfig(ranges, primary_ids.at(0));
+
+  ASSERT_NE(cluster_map, nullptr);
+  EXPECT_TRUE(cluster_map->IsConsistent());
+  const ShardInfo* shard0 = cluster_map->GetShardById(primary_ids.at(0));
+  ASSERT_NE(shard0, nullptr);
+  EXPECT_EQ(shard0->primary->socket_address.primary_endpoint, "10.0.0.1");
+  EXPECT_EQ(shard0->replicas.at(0).socket_address.primary_endpoint, "10.0.0.3");
+  const ShardInfo* shard1 = cluster_map->GetShardById(primary_ids.at(1));
+  ASSERT_NE(shard1, nullptr);
+  EXPECT_EQ(shard1->primary->socket_address.primary_endpoint, "10.0.0.2");
+}
+
 // ============================================================================
 // Replica and Node Location Tests
 // ============================================================================

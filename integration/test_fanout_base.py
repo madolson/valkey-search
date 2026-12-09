@@ -201,6 +201,33 @@ class TestFanout(ValkeySearchClusterTestCase):
             #Remote shard CPU metric should accumulate after handling fanout RPCs.
             assert(sum_of_remote_search_cpu_time_usec(rg.replicas) > cpu_time_before)
 
+    # unknown-endpoint reports a null endpoint and hostname with no hostname set
+    # reports "?". Both still report the node's ip in the metadata.
+    @pytest.mark.parametrize(
+        "setup_test", [{"replica_count": 1}], indirect=True
+    )
+    @pytest.mark.parametrize("endpoint_type", ["unknown-endpoint", "hostname"])
+    def test_fanout_without_preferred_endpoint(self, endpoint_type):
+        index = Index("test", [Tag("t")], prefixes=["doc:"], type=KeyDataType.HASH)
+        index.create(self.client_for_primary(0))
+        for node in self.get_nodes():
+            waiters.wait_for_true(lambda: index_on_node(node.client, index.name))
+        cluster = self.new_cluster_client()
+        num_docs = 30
+        for i in range(num_docs):
+            cluster.execute_command("HSET", f"doc:{i}", "t", "a")
+        for node in self.get_nodes():
+            node.client.execute_command(
+                "CONFIG", "SET", "cluster-preferred-endpoint-type", endpoint_type
+            )
+        self.wait_for_cluster_topology_to_settle()
+        for i in range(self.CLUSTER_SIZE):
+            client = self.new_client_for_primary(i)
+            result = client.execute_command(
+                "FT.SEARCH", index.name, "@t:{a}", "NOCONTENT", "LIMIT", "0", "0"
+            )
+            assert result[0] == num_docs
+
     def test_sample_queue_size_config(self):
         """Test thread-pool-wait-time-samples configuration parameter"""
         rg = self.get_replication_group(0)
