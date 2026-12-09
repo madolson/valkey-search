@@ -81,9 +81,7 @@ INSTANTIATE_TEST_SUITE_P(
         {
             .test_name = "zero_rw_threads",
             .args = "--writer-threads 0 --reader-threads 0 ",
-            .expected_reader_thread_pool_size = 0,
-            .expected_writer_thread_pool_size = 0,
-            .expect_thread_pool_started = true,
+            .expected_load_ret = 1,
         },
         {
             .test_name = "one_rw_threads",

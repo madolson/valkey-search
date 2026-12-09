@@ -240,6 +240,15 @@ absl::Status Number::FromString(std::string_view value) {
   return SetValueOrLog(default_value_, WARNING);
 }
 
+absl::Status Number::Validate(long long value) const {
+  VMSDK_RETURN_IF_ERROR(ConfigBase::Validate(value));
+  if (value < min_value_ || value > max_value_) {
+    return absl::OutOfRangeError(absl::StrFormat(
+        "%s must be between %d and %d", GetName(), min_value_, max_value_));
+  }
+  return absl::OkStatus();
+}
+
 Enum::Enum(std::string_view name, int default_value,
            const std::vector<std::string_view> &names,
            const std::vector<int> &values)

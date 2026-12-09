@@ -260,6 +260,10 @@ class Number : public ConfigBase<long long> {
   int64_t GetMinValue() const { return min_value_; }
   int64_t GetMaxValue() const { return max_value_; }
 
+  // Valkey enforces the bounds on CONFIG SET, but not on module load
+  // arguments, which go through FromString.
+  absl::Status Validate(long long value) const override;
+
  protected:
   // Implementation specific
   absl::Status Register(ValkeyModuleCtx *ctx) override;
