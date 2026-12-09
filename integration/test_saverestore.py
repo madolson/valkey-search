@@ -506,6 +506,34 @@ class TestLoadTrackedKeyMissingFromKeyspace(ValkeySearchTestCaseDebugMode):
         distances = {res[i]: float(res[i + 1][1]) for i in range(1, len(res), 2)}
         assert distances[b"k:1"] == 36.0
 
+    @pytest.mark.parametrize("algo", ["FLAT", "HNSW"])
+    @pytest.mark.parametrize("key_labels", ["yes", "no"])
+    def test_tracked_key_missing_from_key_list(self, algo, key_labels):
+        # No writer saves this, but an RDB can have the vector index track a
+        # key that the saved key list leaves out. k:1 still exists and k:2
+        # does not.
+        self.use_rdb_format("yes", key_labels)
+        self.create_and_fill(algo, "L2")
+        self.client.execute_command("CONFIG", "SET", "rdbcompression", "no")
+        self.client.execute_command("SAVE")
+        path = os.path.join(
+            self.client.execute_command("CONFIG", "GET", "dir")[1].decode(),
+            self.client.execute_command(
+                "CONFIG", "GET", "dbfilename")[1].decode())
+        with open(path, "rb") as f:
+            rdb = bytearray(f.read())
+        # The keyspace holds the first copy of each name and the key list,
+        # saved after the vector index, the last.
+        for name, keyspace_name in ((b"k:1", b"k:1"), (b"k:2", b"j:2")):
+            first, last = rdb.find(name), rdb.rfind(name)
+            assert rdb.count(name) >= 3, rdb.count(name)
+            rdb[first:first + 3] = keyspace_name
+            rdb[last:last + 3] = b"k:9"
+        rdb[-8:] = bytes(8)  # A zero checksum is not verified.
+        with open(path, "wb") as f:
+            f.write(rdb)
+        self.reload_and_check({b"k:0", b"k:1", b"k:3"})
+
 
 class TestMutationQueue(ValkeySearchTestCaseDebugMode):
     def append_startup_args(self, args):
