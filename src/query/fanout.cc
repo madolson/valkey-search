@@ -385,7 +385,7 @@ absl::Status PerformSearchFanoutAsync(
     // per-shard fetch limit. Instead of fetching K from every shard, we
     // calculate a limit based on the distribution profile to cover (offset +
     // limit) results across the cluster.
-    uint64_t K = parameters->limit.first_index + parameters->limit.number;
+    uint64_t K = parameters->limit.End();
     // For queries requiring complete results (e.g., with SORTBY), we must
     // fetch K results from each shard to guarantee global correctness.
     // Also, for small indices (below the configured threshold), we skip the
@@ -401,9 +401,9 @@ absl::Status PerformSearchFanoutAsync(
       uint32_t U = options::GetFanoutDataUniformity().GetValue();
       // 1. Calculate the 'fair_share_limit' (The Base).
       // This is the minimum results needed per shard if data is perfectly
-      // uniform. We use ceiling division (K + N - 1) / N to ensure the total
-      // sum across N shards is at least K.
-      uint64_t fair_share_limit = (K + N - 1) / N;
+      // uniform. We use ceiling division to ensure the total sum across N
+      // shards is at least K, written so it cannot wrap for K near 2^64.
+      uint64_t fair_share_limit = K / N + (K % N != 0);
       // 2. Calculate the 'skew_gap' (The Buffer).
       // The extra results needed if data is skewed. The maximum gap is K -
       // fair_share_limit.
