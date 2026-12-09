@@ -1807,6 +1807,22 @@ absl::Status IndexSchema::LoadIndexExtension(ValkeyModuleCtx *ctx,
     // Update restore progress counter
     Metrics::GetStats().rdb_restore_current_index_keys_loaded = i + 1;
   }
+  // No writer saves a vector index key that the key list leaves out, but an
+  // RDB can carry one. Unreplayed, it has no index_key_info_ entry, so replay
+  // it too and let the keyspace decide whether it stays.
+  std::vector<Key> unlisted_keys;
+  for (const auto *vector_index : GetVectorIndexes()) {
+    VMSDK_RETURN_IF_ERROR(vector_index->ForEachTrackedKey([&](const Key &key) {
+      if (!db_key_info_.Get().contains(key)) {
+        unlisted_keys.push_back(key);
+      }
+      return absl::OkStatus();
+    }));
+  }
+  for (const auto &key : unlisted_keys) {
+    auto keyname = vmsdk::MakeUniqueValkeyString(key->Str());
+    ProcessKeyspaceNotification(ctx, keyname.get(), false);
+  }
 
   if (ForceRDBLoadFailure.GetValue()) {
     return absl::InternalError(
